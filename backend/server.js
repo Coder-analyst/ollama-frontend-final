@@ -13,25 +13,88 @@ import Groq from 'groq-sdk';
 const execAsync = promisify(exec);
 const app = express();
 
+// Maximum content size to send to LLM (in characters)
+// Reduced to 8K to prevent Ollama timeouts on slower hardware
+const MAX_CONTEXT_CHARS = 8000;
+const MAX_URL_CONTENT = 4000;  // URL content limit
+const MAX_FILE_CONTENT = 4000; // File content limit
+
+// Helper function to truncate content if too large
+function truncateContent(content, maxChars = MAX_CONTEXT_CHARS) {
+  if (!content || content.length <= maxChars) return content;
+
+  // Try to find a good break point (end of sentence)
+  const truncated = content.substring(0, maxChars);
+  const lastPeriod = truncated.lastIndexOf('.');
+  const lastNewline = truncated.lastIndexOf('\n');
+  const cutPoint = Math.max(lastPeriod, lastNewline) > maxChars * 0.7
+    ? Math.max(lastPeriod, lastNewline) + 1
+    : maxChars;
+
+  console.warn(`Content truncated from ${content.length} to ${cutPoint} characters`);
+  return truncated.substring(0, cutPoint) + '\n\n[... Content truncated for faster processing ...]';
+}
+
+// Extract key content from HTML/text (removes boilerplate)
+function extractKeyContent(text, maxChars = MAX_URL_CONTENT) {
+  // Remove common boilerplate patterns
+  let cleaned = text
+    .replace(/\[.*?\]\(http[^)]+\)/g, '') // Remove markdown links
+    .replace(/https?:\/\/[^\s]+/g, '')    // Remove URLs
+    .replace(/\n{3,}/g, '\n\n')           // Reduce excessive newlines
+    .replace(/^\s*[-*]\s*/gm, '')         // Remove list markers
+    .replace(/#{1,6}\s*/g, '')            // Remove markdown headers
+    .trim();
+
+  // If still too long, take first portion
+  if (cleaned.length > maxChars) {
+    cleaned = truncateContent(cleaned, maxChars);
+  }
+
+  return cleaned;
+}
+
 // Initialize Groq Client
 // Access key from environment (Vercel) or local .env
 const groq = new Groq({
   apiKey: process.env.GROQ_API_KEY || '', // Fallback for local testing if env missing
 });
 
-async function queryGroq(messages, model = 'llama3-8b-8192') {
+async function queryGroq(messages, model = 'llama3-8b-8192', retryCount = 0) {
+  const MAX_RETRIES = 2;
   try {
+    console.log(`Groq API call (Attempt ${retryCount + 1})...`);
     const chatCompletion = await groq.chat.completions.create({
       messages: messages,
       model: model,
       temperature: 0.7,
-      max_tokens: 2048,
+      max_tokens: 4096,
       top_p: 1,
       stream: false,
       stop: null
     });
-    return chatCompletion.choices[0]?.message?.content || "";
+
+    const content = chatCompletion.choices[0]?.message?.content;
+
+    // Validate response is not empty
+    if (!content || content.trim().length === 0) {
+      console.warn('Groq returned empty response');
+      if (retryCount < MAX_RETRIES) {
+        console.log('Retrying Groq request...');
+        await new Promise(resolve => setTimeout(resolve, 500));
+        return queryGroq(messages, model, retryCount + 1);
+      }
+      throw new Error('Groq returned empty response after retries');
+    }
+
+    console.log(`Groq response received: ${content.length} characters`);
+    return content;
   } catch (error) {
+    if (retryCount < MAX_RETRIES && !error.message.includes('API key')) {
+      console.warn(`Groq error: ${error.message}, retrying...`);
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      return queryGroq(messages, model, retryCount + 1);
+    }
     throw new Error(`Groq API Error: ${error.message}`);
   }
 }
@@ -43,7 +106,13 @@ if (process.env.NODE_ENV !== 'production') {
     if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir);
   });
 }
-const upload = multer({ dest: uploadDir });
+const upload = multer({
+  dest: uploadDir,
+  limits: {
+    fieldSize: 50 * 1024 * 1024, // 50MB for text fields (messages/prompts)
+    fileSize: 50 * 1024 * 1024 // 50MB for uploaded files
+  }
+});
 
 // CORS configuration - allow all origins for development
 app.use(cors({
@@ -56,7 +125,8 @@ app.use((req, res, next) => {
   console.log(`${new Date().toISOString()} - ${req.method} ${req.url} from ${req.headers.origin || 'unknown'}`);
   next();
 });
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // Ollama URL - can be localhost or ngrok URL
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
@@ -145,40 +215,88 @@ async function fetchUrlContent(url) {
 
 // Query Ollama using Chat API with custom URL
 async function queryOllamaWithUrl(messages, model = 'llama3:latest', ollamaUrl = OLLAMA_URL) {
-  try {
-    const modelName = model.includes(':') ? model : `${model}:latest`;
+  const cleanUrl = ollamaUrl.replace(/\/$/, ''); // Remove trailing slash
+  const modelName = model.includes(':') ? model : `${model}:latest`;
 
-    // Prevent Cloud -> Localhost connection attempts here too
-    if ((ollamaUrl.includes('localhost') || ollamaUrl.includes('127.0.0.1')) && process.env.VERCEL) {
-      throw new Error('Vercel cannot connect to localhost directly. Use ngrok.');
+  // Prevent Cloud -> Localhost connection attempts here too
+  if ((cleanUrl.includes('localhost') || cleanUrl.includes('127.0.0.1')) && process.env.VERCEL) {
+    throw new Error('Vercel cannot connect to localhost directly. Use ngrok.');
+  }
+
+  const payload = {
+    model: modelName,
+    messages: messages,
+    stream: false,
+    options: {
+      temperature: 0.7,
+      num_ctx: 4096 // Reduced context for faster processing
     }
+  };
 
-    const response = await fetch(`${ollamaUrl}/api/chat`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'ngrok-skip-browser-warning': 'true'
-      },
-      body: JSON.stringify({
-        model: modelName,
-        messages: messages,
-        stream: false,
-        options: {
-          temperature: 0.7
+  const attemptQuery = async (retryCount = 0) => {
+    // Create AbortController for timeout (2 minutes - reduced for better UX)
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 120000); // 2 min timeout
+
+    try {
+      console.log(`Connecting to Ollama at ${cleanUrl}/api/chat (Attempt ${retryCount + 1})...`);
+      const response = await fetch(`${cleanUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'ngrok-skip-browser-warning': 'true'
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      clearTimeout(timeoutId);
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`Ollama API error: ${response.status} ${response.statusText} - ${errorText}`);
+      }
+
+      const data = await response.json();
+      const content = data?.message?.content;
+
+      // Validate response is not empty
+      if (!content || content.trim().length === 0) {
+        console.warn('Ollama returned empty response');
+        if (retryCount < 2) {
+          console.log('Retrying due to empty response...');
+          await new Promise(resolve => setTimeout(resolve, 500));
+          return attemptQuery(retryCount + 1);
         }
-      })
-    });
+        throw new Error('Ollama returned empty response after retries');
+      }
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Ollama API error: ${response.statusText} - ${errorText}`);
+      console.log(`Ollama response received: ${content.length} characters`);
+      return content;
+    } catch (error) {
+      clearTimeout(timeoutId);
+
+      // Handle timeout/abort
+      if (error.name === 'AbortError') {
+        console.error('Ollama request timed out after 5 minutes');
+        throw new Error('Request timed out. The content may be too large or Ollama is overloaded. Try with shorter content.');
+      }
+
+      if ((error.code === 'ECONNREFUSED' || error.code === 'ETIMEDOUT' || error.type === 'system') && retryCount < 3) {
+        console.warn(`Ollama connection failed (${error.code || error.message}), retrying in 1s...`);
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        return attemptQuery(retryCount + 1);
+      }
+      throw error;
     }
+  };
 
-    const data = await response.json();
-    return data.message.content;
+  try {
+    return await attemptQuery();
   } catch (error) {
+    console.error('Final Ollama Query Error details:', error);
     if (error.code === 'ECONNREFUSED') {
-      throw new Error(`Connection Failed: Could not reach Ollama at ${ollamaUrl}. Ensure ngrok is running.`);
+      throw new Error(`Connection Failed: Could not reach Ollama at ${cleanUrl}. Ensure Ollama is running (ollama serve) and port 11434 is accessible.`);
     }
     throw new Error(`Ollama error: ${error.message}`);
   }
@@ -289,14 +407,17 @@ app.post('/api/query', upload.single('file'), async (req, res) => {
       try {
         console.log(`Fetching content from URL: ${urlToFetch}`);
         const urlContent = await fetchUrlContent(urlToFetch);
+        // Extract key content and truncate for faster processing
+        const cleanedUrlContent = extractKeyContent(urlContent, MAX_URL_CONTENT);
+        console.log(`URL content cleaned: ${urlContent.length} -> ${cleanedUrlContent.length} chars`);
 
         const lastMsgIndex = messages.length - 1;
         if (lastMsgIndex >= 0 && messages[lastMsgIndex].role === 'user') {
-          messages[lastMsgIndex].content += `\n\n[Content from URL: ${urlToFetch}]\n${urlContent}`;
-          fullContext += `\n\n[Content from URL: ${urlToFetch}]\n${urlContent}`;
+          messages[lastMsgIndex].content += `\n\n[Content from URL: ${urlToFetch}]\n${cleanedUrlContent}`;
+          fullContext += `\n\n[Content from URL: ${urlToFetch}]\n${cleanedUrlContent}`;
         } else {
-          messages.push({ role: 'user', content: `\n\n[Content from URL: ${urlToFetch}]\n${urlContent}` });
-          fullContext += `\n\n[Content from URL: ${urlToFetch}]\n${urlContent}`;
+          messages.push({ role: 'user', content: `\n\n[Content from URL: ${urlToFetch}]\n${cleanedUrlContent}` });
+          fullContext += `\n\n[Content from URL: ${urlToFetch}]\n${cleanedUrlContent}`;
         }
 
         metadata.url = urlToFetch;
@@ -313,15 +434,18 @@ app.post('/api/query', upload.single('file'), async (req, res) => {
       try {
         console.log(`Processing file: ${originalName}`);
         const fileContent = await extractText(filePath, req.file.mimetype);
+        // Truncate file content for faster processing
+        const truncatedFileContent = truncateContent(fileContent, MAX_FILE_CONTENT);
+        console.log(`File content: ${fileContent.length} -> ${truncatedFileContent.length} chars`);
 
         // Append file content to the last user message
         const lastMsgIndex = messages.length - 1;
         if (lastMsgIndex >= 0 && messages[lastMsgIndex].role === 'user') {
-          messages[lastMsgIndex].content += `\n\n[Attached File: ${originalName}]\n${fileContent}`;
-          fullContext += `\n\n[Attached File: ${originalName}]\n${fileContent}`;
+          messages[lastMsgIndex].content += `\n\n[Attached File: ${originalName}]\n${truncatedFileContent}`;
+          fullContext += `\n\n[Attached File: ${originalName}]\n${truncatedFileContent}`;
         } else {
-          messages.push({ role: 'user', content: `\n\n[Attached File: ${originalName}]\n${fileContent}` });
-          fullContext += `\n\n[Attached File: ${originalName}]\n${fileContent}`;
+          messages.push({ role: 'user', content: `\n\n[Attached File: ${originalName}]\n${truncatedFileContent}` });
+          fullContext += `\n\n[Attached File: ${originalName}]\n${truncatedFileContent}`;
         }
 
         metadata.type = 'file';
@@ -388,6 +512,17 @@ app.post('/api/query', upload.single('file'), async (req, res) => {
       usedSource = 'Local Ollama';
     }
 
+    // Final validation - ensure we have a valid response
+    if (!responseText || responseText.trim().length === 0) {
+      console.error('WARNING: Final response is empty!');
+      return res.status(500).json({
+        error: 'The AI returned an empty response. Please try again or rephrase your question.',
+        source: usedSource
+      });
+    }
+
+    console.log(`✅ Sending response (${responseText.length} chars) from ${usedSource}`);
+
     res.json({
       response: responseText,
       metadata,
@@ -443,7 +578,7 @@ const PORT = process.env.PORT || 5001;
 
 // Only listen if run directly (not imported as a module/Vercel)
 if (process.env.NODE_ENV !== 'production' || import.meta.url === `file://${process.argv[1]}`) {
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Backend running on:`);
     console.log(`  - Local:   http://localhost:${PORT}`);
 
@@ -460,6 +595,17 @@ if (process.env.NODE_ENV !== 'production' || import.meta.url === `file://${proce
     console.log(`\n🔒 Security Testing Mode Enabled`);
     console.log(`Features: URL Fetch, Raw Prompt Logging, No Auto-Formatting`);
   });
+
+  // Increase Server Timeout to 10 minutes to handle large LLM requests
+  server.setTimeout(600000);
 }
+
+// Global Error Handler
+app.use((err, req, res, next) => {
+  console.error('------- GLOBAL SERVER ERROR -------');
+  console.error(err.stack);
+  console.error('-----------------------------------');
+  res.status(500).json({ error: err.message || 'Internal Server Error' });
+});
 
 export default app;
